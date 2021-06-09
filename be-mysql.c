@@ -34,6 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <mosquitto.h>
+#include <pthread.h>
 #include "be-mysql.h"
 #include "log.h"
 #include "hash.h"
@@ -135,7 +136,7 @@ void *be_mysql_init()
 		reconnect = true;
 		mysql_options(conf->mysql, MYSQL_OPT_RECONNECT, &reconnect);
 	}
-	if (!mysql_real_connect(conf->mysql, host, user, pass, dbname, port, NULL, 0)) {
+	if (!mysql_real_connect(conf->mysql, host, user, pass, dbname, port, NULL, CLIENT_MULTI_RESULTS | CLIENT_MULTI_STATEMENTS)) {
 		_log(LOG_NOTICE, "%s", mysql_error(conf->mysql));
 		if (!conf->auto_connect && !reconnect) {
 			free(conf);
@@ -177,7 +178,7 @@ static char *escape(void *handle, const char *value, long *vlen)
 static bool auto_connect(struct mysql_backend *conf)
 {
 	if (conf->auto_connect) {
-		if (!mysql_real_connect(conf->mysql, conf->host, conf->user, conf->pass, conf->dbname, conf->port, NULL, 0)) {
+		if (!mysql_real_connect(conf->mysql, conf->host, conf->user, conf->pass, conf->dbname, conf->port, NULL, CLIENT_MULTI_RESULTS | CLIENT_MULTI_STATEMENTS)) {
 			fprintf(stderr, "do auto_connect but %s\n", mysql_error(conf->mysql));
 			return false;
 		}
@@ -313,6 +314,84 @@ out:
  * / ignore ACC
  */
 
+/* Does a topic match a subscription? */
+static int INTERNAL_mosquitto_topic_matches_sub(const char *sub, const char *topic, bool *result)
+{
+	int slen, tlen;
+	int spos, tpos;
+	bool multilevel_wildcard = false;
+
+	if(!sub || !topic || !result) return -1;
+
+	slen = strlen(sub);
+	tlen = strlen(topic);
+
+	if(slen && tlen){
+		if((sub[0] == '$' && topic[0] != '$')
+				|| (topic[0] == '$' && sub[0] != '$')){
+
+			*result = false;
+			return 0;
+		}
+	}
+
+	spos = 0;
+	tpos = 0;
+
+	while(spos < slen && tpos < tlen){
+		if(sub[spos] == topic[tpos]){
+			if(tpos == tlen-1){
+				/* Check for e.g. foo matching foo/# */
+				if(spos == slen-3 
+						&& sub[spos+1] == '/'
+						&& sub[spos+2] == '#'){
+					*result = true;
+					multilevel_wildcard = true;
+					return 0;
+				}
+			}
+			spos++;
+			tpos++;
+			if(spos == slen && tpos == tlen){
+				*result = true;
+				return 0;
+			}else if(tpos == tlen && spos == slen-1 && sub[spos] == '+'){
+				spos++;
+				*result = true;
+				return 0;
+			}
+		}else{
+			if(sub[spos] == '+'){
+				spos++;
+				while(tpos < tlen && topic[tpos] != '/'){
+					tpos++;
+				}
+				if(tpos == tlen && spos == slen){
+					*result = true;
+					return 0;
+				}
+			}else if(sub[spos] == '#'){
+				multilevel_wildcard = true;
+				if(spos+1 != slen){
+					*result = false;
+					return 0;
+				}else{
+					*result = true;
+					return 0;
+				}
+			}else{
+				*result = false;
+				return 0;
+			}
+		}
+	}
+	if(multilevel_wildcard == false && (tpos < tlen || spos < slen)){
+		*result = false;
+	}
+
+	return 0;
+}
+
 int be_mysql_aclcheck(void *handle, const char *clientid, const char *username, const char *topic, int acc)
 {
 	struct mysql_backend *conf = (struct mysql_backend *)handle;
@@ -322,6 +401,8 @@ int be_mysql_aclcheck(void *handle, const char *clientid, const char *username, 
 	bool bf;
 	MYSQL_RES *res = NULL;
 	MYSQL_ROW rowdata;
+
+	int status;
 
 	if (!conf || !conf->aclquery)
 		return BACKEND_DEFER;
@@ -342,42 +423,60 @@ int be_mysql_aclcheck(void *handle, const char *clientid, const char *username, 
 	sprintf(query, conf->aclquery, u, acc);
 	free(u);
 
-	//_log(LOG_DEBUG, "SQL: %s", query);
+	_log(LOG_DEBUG, "SQL: %s", query);
 
 	if (mysql_query(conf->mysql, query)) {
 		_log(LOG_NOTICE, "%s", mysql_error(conf->mysql));
 		match = BACKEND_ERROR;
 		goto out;
 	}
-	res = mysql_store_result(conf->mysql);
-	if (mysql_num_fields(res) != 1) {
-		fprintf(stderr, "numfields not ok\n");
-		goto out;
-	}
-	while (match == 0 && (rowdata = mysql_fetch_row(res)) != NULL) {
-		if ((v = rowdata[0]) != NULL) {
+	
+	/* process each statement result */
+	do {
+	  /* did current statement return data? */
+	  res = mysql_store_result(conf->mysql);
+	  if (res)
+	  {
+		/* yes; process rows and free the result set */
+		if (mysql_num_fields(res) == 1) {
+			while (match == 0 && (rowdata = mysql_fetch_row(res)) != NULL) {
+						fprintf(stderr,"123 %s\n", rowdata[0]);
+				if ((v = rowdata[0]) != NULL) {
 
-			/*
-			 * Check mosquitto_match_topic. If true, if true, set
-			 * match and break out of loop.
-			 */
+					/*
+					 * Check mosquitto_match_topic. If true, if true, set
+					 * match and break out of loop.
+					 */
 
-			char *expanded;
+					char *expanded;
 
-			t_expand(clientid, username, v, &expanded);
-			if (expanded && *expanded) {
-				mosquitto_topic_matches_sub(expanded, topic, &bf);
-				if (bf) match = BACKEND_ALLOW;
-				_log(LOG_DEBUG, "  mysql: topic_matches(%s, %s) == %d",
-				     expanded, v, bf);
+					t_expand(clientid, username, v, &expanded);
+					if (expanded && *expanded) {
+						INTERNAL_mosquitto_topic_matches_sub(expanded, topic, &bf);
+						if (bf) match = BACKEND_ALLOW;
+						_log(LOG_DEBUG, "  mysql: topic_matches(%s, %s, %s) == %d",
+							 topic, expanded, v, bf);
 
-				free(expanded);
+						free(expanded);
+					}
+				}
 			}
 		}
-	}
+		mysql_free_result(res);
+	  }
+	  else    /* no result set or error */
+	  {
+		  fprintf(stderr, "ACL No resulte\n");
+	  }
+	  /* more results? -1 = no, >0 = error, 0 = yes (keep looping) */
+	  if ((status = mysql_next_result(conf->mysql)) > 0) {
+		fprintf(stderr, "ACL Could not execute statement\n");
+	  }
+	} while (status == 0);	
+
 
 out:
-
+	fprintf(stderr,"13232312 res free\n");
 	mysql_free_result(res);
 	free(query);
 
