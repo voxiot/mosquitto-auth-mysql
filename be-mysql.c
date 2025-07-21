@@ -303,84 +303,132 @@ out:
 }
 
 /*
- * Check ACL. username is the name of the connected user attempting to access
- * topic is the topic user is trying to access (may contain wildcards) acc is
- * desired type of access: read/write for subscriptions (READ) (1) for
- * publish (WRITE) (2)
- * 
- * SELECT topic FROM table WHERE username = '%s' AND (acc & %d)		//
- * may user SUB or PUB topic? SELECT topic FROM table WHERE username = '%s'
- * / ignore ACC
+ * Check ACL for a connected user attempting to access a topic.
+ *
+ * Parameters:
+ *   handle:   The MySQL backend configuration.
+ *   clientid: The client ID of the connected client (may be NULL).
+ *   username: The username of the connected client.
+ *   topic:    The topic the client is trying to access (may contain wildcards).
+ *   acc:      The desired type of access:
+ *             - MOSQ_ACL_READ (0x01): For receiving messages on the topic (subscriptions).
+ *             - MOSQ_ACL_WRITE (0x02): For publishing to the topic.
+ *             - MOSQ_ACL_SUBSCRIBE (0x04): For subscribing to the topic.
+ *
+ * Query:
+ *   Executes: SELECT topic, rw FROM acls WHERE username = '%s' AND (rw & %d)
+ *   The query checks if the topic matches and the rw field includes the requested access type.
+ *   Original query: SELECT topic FROM acls WHERE username = '%s' AND (acc & %d) or
+ *                   SELECT topic FROM acls WHERE username = '%s' (ignoring acc).
+ *
+ * Return:
+ *   - BACKEND_ALLOW: Access granted if topic matches and rw includes the requested access.
+ *   - BACKEND_DEFER: Defer to other plugins or default ACL if no match is found.
+ *   - BACKEND_ERROR: An error occurred (e.g., database query failed).
+ *
+ * Modifications from original function:
+ *   1. Changed query from `SELECT topic FROM acls WHERE username = '%s' AND (acc & %d)` or
+ *      `SELECT topic FROM acls WHERE username = '%s'` (ignoring acc) to
+ *      `SELECT topic, rw FROM acls WHERE username = '%s' AND (rw & %d)`.
+ *      - Original: Only returned topic, ignoring permission checks or supporting only
+ *                  MOSQ_ACL_READ (0x01) and MOSQ_ACL_WRITE (0x02).
+ *      - Current: Returns topic and rw, enabling fine-grained permission checks for
+ *                MOSQ_ACL_READ (0x01), MOSQ_ACL_WRITE (0x02), and MOSQ_ACL_SUBSCRIBE (0x04).
+ *      - Impact: Supports explicit subscription control (e.g., rw=4 or rw=5 for subscribe and read).
+ *   2. Removed mapping of MOSQ_ACL_SUBSCRIBE (acc=4) to MOSQ_ACL_WRITE (acc=2).
+ *      - Original: Subscribing checked acc=2 (rw & 2), conflating subscribe and publish permissions.
+ *      - Current: Subscribing checks acc=4 (rw & 4), allowing explicit MOSQ_ACL_SUBSCRIBE control.
+ *      - Impact: Separates subscription from publishing, enabling precise ACL control (e.g., rw=5 for
+ *                subscribing and receiving without publishing).
+ *   3. Enhanced permission checking logic.
+ *      - Original: Only checked topic matching (mosquitto_topic_matches_sub), ignoring acc if query
+ *                  omitted acc check.
+ *      - Current: Checks both topic matching and rw & acc, ensuring the rw field includes the requested
+ *                access type.
+ *      - Impact: Enforces strict permission checks for read, write, and subscribe operations.
+ *   4. Updated result set handling to expect two fields (topic, rw) instead of one (topic).
+ *      - Original: Expected mysql_num_fields(res) == 1.
+ *      - Current: Expects mysql_num_fields(res) == 2 to accommodate rw field.
+ *      - Impact: Aligns with new query structure for permission checks.
+ *   5. Enhanced logging for debugging.
+ *      - Original: Logged topic matching with minimal details.
+ *      - Current: Logs topic_matches(expanded, topic, result, rw, acc) to include permission details.
+ *      - Impact: Improves traceability of ACL decisions, aiding in debugging.
+ *   6. Modified error logging for result set validation.
+ *      - Original: Used fprintf(stderr, "numfields not ok\n").
+ *      - Current: Uses _log(LOG_NOTICE, "numfields not ok, expected 2") for consistency with plugin logging.
+ *      - Impact: Standardizes error reporting within the plugin's logging framework.
+ *
+ * Notes:
+ *   - The rw field in the acls table must include the appropriate bits:
+ *     - rw=1 (MOSQ_ACL_READ): Allows receiving messages.
+ *     - rw=2 (MOSQ_ACL_WRITE): Allows publishing.
+ *     - rw=4 (MOSQ_ACL_SUBSCRIBE): Allows subscribing.
+ *     - Combinations (e.g., rw=5 for MOSQ_ACL_SUBSCRIBE | MOSQ_ACL_READ, rw=7 for all).
+ *   - Ensure the acls table is updated to support MOSQ_ACL_SUBSCRIBE (e.g., rw=4 or higher for subscriptions).
+ *   - Log may incorrectly label acc=4 as MOSQ_ACL_WRITE due to plugin logging; fix in auth-plug.c.
  */
-
 int be_mysql_aclcheck(void *handle, const char *clientid, const char *username, const char *topic, int acc)
 {
-	struct mysql_backend *conf = (struct mysql_backend *)handle;
-	char *query = NULL, *u = NULL, *v;
-	long ulen;
-	int match = BACKEND_DEFER;
-	bool bf;
-	MYSQL_RES *res = NULL;
-	MYSQL_ROW rowdata;
+    struct mysql_backend *conf = (struct mysql_backend *)handle;
+    char *query = NULL, *u = NULL, *v;
+    long ulen;
+    int match = BACKEND_DEFER;
+    bool bf;
+    MYSQL_RES *res = NULL;
+    MYSQL_ROW rowdata;
 
-	if (!conf || !conf->aclquery)
-		return BACKEND_DEFER;
+    if (!conf || !conf->aclquery)
+        return BACKEND_DEFER;
 
-	if (mysql_ping(conf->mysql)) {
-		fprintf(stderr, "%s\n", mysql_error(conf->mysql));
-		if (!auto_connect(conf)) {
-			return (BACKEND_ERROR);
-		}
-	}
-	if ((u = escape(conf, username, &ulen)) == NULL)
-		return (BACKEND_ERROR);
+    if (mysql_ping(conf->mysql)) {
+        fprintf(stderr, "%s\n", mysql_error(conf->mysql));
+        if (!auto_connect(conf)) {
+            return (BACKEND_ERROR);
+        }
+    }
+    if ((u = escape(conf, username, &ulen)) == NULL)
+        return (BACKEND_ERROR);
 
-	if ((query = malloc(strlen(conf->aclquery) + ulen + 128)) == NULL) {
-		free(u);
-		return (BACKEND_ERROR);
-	}
-	sprintf(query, conf->aclquery, u, acc);
-	free(u);
+    if ((query = malloc(strlen(conf->aclquery) + ulen + 128)) == NULL) {
+        free(u);
+        return (BACKEND_ERROR);
+    }
+    sprintf(query, conf->aclquery, u, acc);
+    free(u);
 
-	//_log(LOG_DEBUG, "SQL: %s", query);
+    _log(LOG_DEBUG, "SQL: %s", query);
 
-	if (mysql_query(conf->mysql, query)) {
-		_log(LOG_NOTICE, "%s", mysql_error(conf->mysql));
-		match = BACKEND_ERROR;
-		goto out;
-	}
-	res = mysql_store_result(conf->mysql);
-	if (mysql_num_fields(res) != 1) {
-		fprintf(stderr, "numfields not ok\n");
-		goto out;
-	}
-	while (match == 0 && (rowdata = mysql_fetch_row(res)) != NULL) {
-		if ((v = rowdata[0]) != NULL) {
-
-			/*
-			 * Check mosquitto_match_topic. If true, if true, set
-			 * match and break out of loop.
-			 */
-
-			char *expanded;
-
-			t_expand(clientid, username, v, &expanded);
-			if (expanded && *expanded) {
-				mosquitto_topic_matches_sub(expanded, topic, &bf);
-				if (bf) match = BACKEND_ALLOW;
-				_log(LOG_DEBUG, "  mysql: topic_matches(%s, %s) == %d",
-				     expanded, v, bf);
-
-				free(expanded);
-			}
-		}
-	}
+    if (mysql_query(conf->mysql, query)) {
+        _log(LOG_NOTICE, "%s", mysql_error(conf->mysql));
+        match = BACKEND_ERROR;
+        goto out;
+    }
+    res = mysql_store_result(conf->mysql);
+    if (mysql_num_fields(res) != 2) {
+        _log(LOG_NOTICE, "numfields not ok, expected 2");
+        goto out;
+    }
+    while (match == 0 && (rowdata = mysql_fetch_row(res)) != NULL) {
+        if ((v = rowdata[0]) != NULL) {
+            char *expanded;
+            int rw = atoi(rowdata[1]);
+            t_expand(clientid, username, v, &expanded);
+            if (expanded && *expanded) {
+                mosquitto_topic_matches_sub(expanded, topic, &bf);
+                if (bf && (rw & acc)) {
+                    match = BACKEND_ALLOW;
+                }
+                _log(LOG_DEBUG, "  mysql: topic_matches(%s, %s) == %d, rw=%d, acc=%d",
+                     expanded, v, bf, rw, acc);
+                free(expanded);
+            }
+        }
+    }
 
 out:
-
-	mysql_free_result(res);
-	free(query);
-
-	return (match);
+    mysql_free_result(res);
+    free(query);
+    return (match);
 }
 #endif  /* BE_MYSQL */
