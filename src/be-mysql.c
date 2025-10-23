@@ -1,11 +1,11 @@
 /*
  * Copyright (c) 2013, 2014 Jan-Piet Mens <jp@mens.de>
  * All rights reserved.
- * 
+ *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions are
  * met:
- * 
+ *
  * 1. Redistributions of source code must retain the above copyright notice,
  * this list of conditions and the following disclaimer. 2. Redistributions
  * in binary form must reproduce the above copyright notice, this list of
@@ -14,7 +14,7 @@
  * nor the names of its contributors may be used to endorse or promote
  * products derived from this software without specific prior written
  * permission.
- * 
+ *
  * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
  * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
  * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
@@ -43,7 +43,7 @@
 struct mysql_backend {
 	MYSQL *mysql;
 	char *host;
-	int port;	
+	int port;
 	char *dbname;
 	char *user;
 	char *pass;
@@ -72,9 +72,9 @@ void *be_mysql_init()
 	char *userquery;
 	char *opt_flag;
 	int port;
-	bool ssl_enabled;	
+	bool ssl_enabled;
 	bool reconnect = false;
-	
+
 
 	_log(LOG_DEBUG, "}}}} MYSQL");
 
@@ -83,7 +83,7 @@ void *be_mysql_init()
 	user = p_stab("user");
 	pass = p_stab("pass");
 	dbname = p_stab("dbname");
-	
+
 	opt_flag = get_bool("ssl_enabled", "false");
 	if (!strcmp("true", opt_flag)) {
 		ssl_enabled = true;
@@ -94,12 +94,12 @@ void *be_mysql_init()
 		_log(LOG_DEBUG, "SSL is disabled");
 	}
 
-	ssl_key = p_stab("ssl_key");	
+	ssl_key = p_stab("ssl_key");
 	ssl_cert = p_stab("ssl_cert");
 	ssl_ca = p_stab("ssl_ca");
 	ssl_capath = p_stab("ssl_capath");
 	ssl_cipher = p_stab("ssl_cipher");
-		
+
 	host = (host) ? host : strdup("localhost");
 	port = (!p) ? 3306 : atoi(p);
 
@@ -126,7 +126,7 @@ void *be_mysql_init()
 	if(ssl_enabled){
 		mysql_ssl_set(conf->mysql, ssl_key, ssl_cert, ssl_ca, ssl_capath, ssl_cipher);
 	}
-	
+
 	opt_flag = get_bool("mysql_auto_connect", "true");
 	if (!strcmp("true", opt_flag)) {
 		conf->auto_connect = true;
@@ -139,8 +139,8 @@ void *be_mysql_init()
 	if (!mysql_real_connect(conf->mysql, host, user, pass, dbname, port, NULL, CLIENT_MULTI_RESULTS | CLIENT_MULTI_STATEMENTS)) {
 		_log(LOG_NOTICE, "%s", mysql_error(conf->mysql));
 		if (!conf->auto_connect && !reconnect) {
-			free(conf);
 			mysql_close(conf->mysql);
+			free(conf);
 			return (NULL);
 		}
 	}
@@ -304,14 +304,70 @@ out:
 }
 
 /*
- * Check ACL. username is the name of the connected user attempting to access
- * topic is the topic user is trying to access (may contain wildcards) acc is
- * desired type of access: read/write for subscriptions (READ) (1) for
- * publish (WRITE) (2)
- * 
- * SELECT topic FROM table WHERE username = '%s' AND (acc & %d)		//
- * may user SUB or PUB topic? SELECT topic FROM table WHERE username = '%s'
- * / ignore ACC
+ * Check ACL for a connected user attempting to access a topic.
+ *
+ * Parameters:
+ *   handle:   The MySQL backend configuration.
+ *   clientid: The client ID of the connected client (may be NULL).
+ *   username: The username of the connected client.
+ *   topic:    The topic the client is trying to access (may contain wildcards).
+ *   acc:      The desired type of access:
+ *             - MOSQ_ACL_READ (0x01): For receiving messages on the topic (subscriptions).
+ *             - MOSQ_ACL_WRITE (0x02): For publishing to the topic.
+ *             - MOSQ_ACL_SUBSCRIBE (0x04): For subscribing to the topic.
+ *
+ * Query:
+ *   Executes: SELECT topic, rw FROM acls WHERE username = '%s' AND (rw & %d)
+ *   The query checks if the topic matches and the rw field includes the requested access type.
+ *   Original query: SELECT topic FROM acls WHERE username = '%s' AND (acc & %d) or
+ *                   SELECT topic FROM acls WHERE username = '%s' (ignoring acc).
+ *
+ * Return:
+ *   - BACKEND_ALLOW: Access granted if topic matches and rw includes the requested access.
+ *   - BACKEND_DEFER: Defer to other plugins or default ACL if no match is found.
+ *   - BACKEND_ERROR: An error occurred (e.g., database query failed).
+ *
+ * Modifications from original function:
+ *   1. Changed query from `SELECT topic FROM acls WHERE username = '%s' AND (acc & %d)` or
+ *      `SELECT topic FROM acls WHERE username = '%s'` (ignoring acc) to
+ *      `SELECT topic, rw FROM acls WHERE username = '%s' AND (rw & %d)`.
+ *      - Original: Only returned topic, ignoring permission checks or supporting only
+ *                  MOSQ_ACL_READ (0x01) and MOSQ_ACL_WRITE (0x02).
+ *      - Current: Returns topic and rw, enabling fine-grained permission checks for
+ *                MOSQ_ACL_READ (0x01), MOSQ_ACL_WRITE (0x02), and MOSQ_ACL_SUBSCRIBE (0x04).
+ *      - Impact: Supports explicit subscription control (e.g., rw=4 or rw=5 for subscribe and read).
+ *   2. Removed mapping of MOSQ_ACL_SUBSCRIBE (acc=4) to MOSQ_ACL_WRITE (acc=2).
+ *      - Original: Subscribing checked acc=2 (rw & 2), conflating subscribe and publish permissions.
+ *      - Current: Subscribing checks acc=4 (rw & 4), allowing explicit MOSQ_ACL_SUBSCRIBE control.
+ *      - Impact: Separates subscription from publishing, enabling precise ACL control (e.g., rw=5 for
+ *                subscribing and receiving without publishing).
+ *   3. Enhanced permission checking logic.
+ *      - Original: Only checked topic matching (mosquitto_topic_matches_sub), ignoring acc if query
+ *                  omitted acc check.
+ *      - Current: Checks both topic matching and rw & acc, ensuring the rw field includes the requested
+ *                access type.
+ *      - Impact: Enforces strict permission checks for read, write, and subscribe operations.
+ *   4. Updated result set handling to expect two fields (topic, rw) instead of one (topic).
+ *      - Original: Expected mysql_num_fields(res) == 1.
+ *      - Current: Expects mysql_num_fields(res) == 2 to accommodate rw field.
+ *      - Impact: Aligns with new query structure for permission checks.
+ *   5. Enhanced logging for debugging.
+ *      - Original: Logged topic matching with minimal details.
+ *      - Current: Logs topic_matches(expanded, topic, result, rw, acc) to include permission details.
+ *      - Impact: Improves traceability of ACL decisions, aiding in debugging.
+ *   6. Modified error logging for result set validation.
+ *      - Original: Used fprintf(stderr, "numfields not ok\n").
+ *      - Current: Uses _log(LOG_NOTICE, "numfields not ok, expected 2") for consistency with plugin logging.
+ *      - Impact: Standardizes error reporting within the plugin's logging framework.
+ *
+ * Notes:
+ *   - The rw field in the acls table must include the appropriate bits:
+ *     - rw=1 (MOSQ_ACL_READ): Allows receiving messages.
+ *     - rw=2 (MOSQ_ACL_WRITE): Allows publishing.
+ *     - rw=4 (MOSQ_ACL_SUBSCRIBE): Allows subscribing.
+ *     - Combinations (e.g., rw=5 for MOSQ_ACL_SUBSCRIBE | MOSQ_ACL_READ, rw=7 for all).
+ *   - Ensure the acls table is updated to support MOSQ_ACL_SUBSCRIBE (e.g., rw=4 or higher for subscriptions).
+ *   - Log may incorrectly label acc=4 as MOSQ_ACL_WRITE due to plugin logging; fix in auth-plug.c.
  */
 
 /* Does a topic match a subscription? */
@@ -342,7 +398,7 @@ static int INTERNAL_mosquitto_topic_matches_sub(const char *sub, const char *top
 		if(sub[spos] == topic[tpos]){
 			if(tpos == tlen-1){
 				/* Check for e.g. foo matching foo/# */
-				if(spos == slen-3 
+				if(spos == slen-3
 						&& sub[spos+1] == '/'
 						&& sub[spos+2] == '#'){
 					*result = true;
@@ -394,34 +450,34 @@ static int INTERNAL_mosquitto_topic_matches_sub(const char *sub, const char *top
 
 int be_mysql_aclcheck(void *handle, const char *clientid, const char *username, const char *topic, int acc)
 {
-	struct mysql_backend *conf = (struct mysql_backend *)handle;
-	char *query = NULL, *u = NULL, *v;
-	long ulen;
-	int match = BACKEND_DEFER;
-	bool bf;
-	MYSQL_RES *res = NULL;
-	MYSQL_ROW rowdata;
+    struct mysql_backend *conf = (struct mysql_backend *)handle;
+    char *query = NULL, *u = NULL, *v;
+    long ulen;
+    int match = BACKEND_DEFER;
+    bool bf;
+    MYSQL_RES *res = NULL;
+    MYSQL_ROW rowdata;
 
 	int status;
 
 	if (!conf || !conf->aclquery)
 		return BACKEND_DEFER;
 
-	if (mysql_ping(conf->mysql)) {
-		fprintf(stderr, "%s\n", mysql_error(conf->mysql));
-		if (!auto_connect(conf)) {
-			return (BACKEND_ERROR);
-		}
-	}
-	if ((u = escape(conf, username, &ulen)) == NULL)
-		return (BACKEND_ERROR);
+    if (mysql_ping(conf->mysql)) {
+        fprintf(stderr, "%s\n", mysql_error(conf->mysql));
+        if (!auto_connect(conf)) {
+            return (BACKEND_ERROR);
+        }
+    }
+    if ((u = escape(conf, username, &ulen)) == NULL)
+        return (BACKEND_ERROR);
 
-	if ((query = malloc(strlen(conf->aclquery) + ulen + 128)) == NULL) {
-		free(u);
-		return (BACKEND_ERROR);
-	}
-	sprintf(query, conf->aclquery, u, acc);
-	free(u);
+    if ((query = malloc(strlen(conf->aclquery) + ulen + 128)) == NULL) {
+        free(u);
+        return (BACKEND_ERROR);
+    }
+    sprintf(query, conf->aclquery, u, acc);
+    free(u);
 
 	_log(LOG_DEBUG, "SQL: %s", query);
 
@@ -430,7 +486,7 @@ int be_mysql_aclcheck(void *handle, const char *clientid, const char *username, 
 		match = BACKEND_ERROR;
 		goto out;
 	}
-	
+
 	/* process each statement result */
 	do {
 	  /* did current statement return data? */
@@ -472,7 +528,7 @@ int be_mysql_aclcheck(void *handle, const char *clientid, const char *username, 
 	  if ((status = mysql_next_result(conf->mysql)) > 0) {
 		fprintf(stderr, "ACL Could not execute statement\n");
 	  }
-	} while (status == 0);	
+	} while (status == 0);
 
 
 out:
