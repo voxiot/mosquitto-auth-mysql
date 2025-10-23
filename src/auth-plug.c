@@ -521,12 +521,12 @@ int mosquitto_auth_unpwd_check(void *userdata, const char *username, const char 
 		free(e->username);
 		free(e->clientid);
 		e->username = strdup(username);
-		e->clientid = strdup("client id not available");
+		e->clientid = strdup(mosquitto_client_id(client));
 	} else {
 		e = (struct cliententry *)malloc(sizeof(struct cliententry));
 		e->key = (void *)client;
 		e->username = strdup(username);
-		e->clientid = strdup("client id not available");
+		e->clientid = strdup(mosquitto_client_id(client));
 		HASH_ADD(hh, ud->clients, key, sizeof(void *), e);
 	}
 #endif
@@ -552,7 +552,7 @@ int mosquitto_auth_unpwd_check(void *userdata, const char *username, const char 
 			free(phash);
 			phash = NULL;
 		}
-#if MOSQ_AUTH_PLUGIN_VERSION >=3	
+#if MOSQ_AUTH_PLUGIN_VERSION >=3
 		rc = b->getuser(b->conf, username, password, &phash, mosquitto_client_id(client));
 #else
 		rc = b->getuser(b->conf, username, password, &phash, NULL);
